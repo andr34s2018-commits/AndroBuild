@@ -1,0 +1,120 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "HTTPS URL of the Android project ZIP"
+        required: true
+        type: string
+      release_tag:
+        description: "Optional release tag, for example v0.1.0"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK from ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Validate and download project ZIP
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["SOURCE_URL"])
+          if u.scheme != "https" or not u.netloc:
+              raise SystemExit("source_url must be a valid HTTPS URL")
+          PY
+          curl --fail --location --retry 3 --output project.zip "$SOURCE_URL"
+          test -s project.zip
+          mkdir source
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import PurePosixPath
+          with zipfile.ZipFile("project.zip") as z:
+              for item in z.infolist():
+                  p = PurePosixPath(item.filename)
+                  if p.is_absolute() or ".." in p.parts:
+                      raise SystemExit("Unsafe path in ZIP archive")
+              z.extractall("source")
+          PY
+
+      - name: Locate Android Gradle project
+        id: project
+        run: |
+          ROOT="$(find source -name settings.gradle -o -name settings.gradle.kts | head -n 1 | xargs -r dirname)"
+          if [ -z "$ROOT" ]; then
+            ROOT="$(find source -name gradlew | head -n 1 | xargs -r dirname)"
+          fi
+          if [ -z "$ROOT" ]; then
+            echo "No Android Gradle project (settings.gradle[.kts] or gradlew) found in ZIP."
+            exit 1
+          fi
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build APK
+        working-directory: ${{ steps.project.outputs.root }}
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon assembleDebug
+          else
+            echo "Gradle wrapper is required. Include gradlew and gradle/wrapper in the ZIP."
+            exit 1
+          fi
+
+      - name: Collect APK files
+        run: |
+          mkdir -p output
+          find "${{ steps.project.outputs.root }}" -type f -path "*/build/outputs/apk/*/*.apk" -exec cp {} output/ \;
+          if [ -z "$(find output -name '*.apk' -print -quit)" ]; then
+            echo "Build completed but no APK was found."
+            exit 1
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroBuild-APK
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish APK release
+    if: ${{ inputs.release_tag != '' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: AndroBuild-APK
+          path: release-files
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: AndroBuild ${{ inputs.release_tag }}
+          generate_release_notes: true
+          files: release-files/*.apk
